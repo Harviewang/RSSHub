@@ -1,5 +1,6 @@
 import { load } from 'cheerio';
 import type { Context } from 'hono';
+import JSON5 from 'json5';
 import pMap from 'p-map';
 
 import type { DataItem } from '@/types';
@@ -10,6 +11,7 @@ import { getRouteLimit } from '@/utils/route-limit';
 import { parseDate } from '@/utils/time';
 
 export const requestOptions = { timeout: 10000, retry: 0 } as const;
+export const policyBrowserHeaders = { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36' };
 
 export function policyDate(value?: string) {
     if (!value) {
@@ -28,10 +30,14 @@ interface HtmlPolicyOptions {
     yearFromLink?: boolean;
     remove?: string;
     attachments?: string;
+    headers?: Record<string, string>;
+    dateSelector?: string;
+    preferListDate?: boolean;
+    scriptAttachments?: boolean;
 }
 
 export async function htmlPolicyFeed(ctx: Context, options: HtmlPolicyOptions) {
-    let response = await ofetch<string>(options.link, requestOptions);
+    let response = await ofetch<string>(options.link, { ...requestOptions, headers: options.headers });
     if (options.embeddedRecords) {
         // JPage embeds the first three UI pages in XML; expose only its first page.
         response = response
@@ -56,7 +62,7 @@ export async function htmlPolicyFeed(ctx: Context, options: HtmlPolicyOptions) {
                 return [];
             }
             seen.add(link);
-            const dateText = row.find('span, i').text();
+            const dateText = row.find(options.dateSelector ?? 'span, i').text();
             let date = dateText.match(/\d{4}[-/]\d{1,2}[-/]\d{1,2}/)?.[0];
             if (!date && options.yearFromLink) {
                 const monthDay = dateText.match(/\d{2}-\d{2}/)?.[0];
@@ -93,7 +99,7 @@ function detailFetchable(link?: string) {
     }
 }
 
-export async function policyDetails(list: DataItem[], selectors: string[], options: { remove?: string; attachments?: string } = {}) {
+export async function policyDetails(list: DataItem[], selectors: string[], options: { remove?: string; attachments?: string; headers?: Record<string, string>; preferListDate?: boolean; scriptAttachments?: boolean } = {}) {
     return await pMap(
         list,
         async (item) => {
@@ -103,7 +109,7 @@ export async function policyDetails(list: DataItem[], selectors: string[], optio
             }
             try {
                 const detail = await cache.tryGet(`gov-policy-body:${item.link}`, async () => {
-                    const response = await ofetch<string>(item.link!, { ...requestOptions, publicOnly: true });
+                    const response = await ofetch<string>(item.link!, { ...requestOptions, publicOnly: true, headers: options.headers });
                     const $ = load(response);
                     const selector = selectors.find((candidate) => $(candidate).length);
                     if (!selector) {
@@ -112,6 +118,17 @@ export async function policyDetails(list: DataItem[], selectors: string[], optio
                     const content = $(selector).first();
                     if (options.attachments) {
                         content.append($(options.attachments));
+                    }
+                    if (options.scriptAttachments) {
+                        // Fujian exposes attachment metadata as a JS literal, not as rendered anchors.
+                        const literal = response.match(/\bvar\s+fLinks\s*=\s*(\[[\s\S]*?\])\s*(?:;|\n)/)?.[1];
+                        const files: Array<{ link: string; name?: string }> = literal ? JSON5.parse(literal) : [];
+                        for (const file of files) {
+                            const url = new URL(file.link, item.link);
+                            if (/^https?:$/.test(url.protocol) && fileLink.test(url.pathname)) {
+                                content.append(`<p><a href="${escapeHtml(url.href)}">${escapeHtml(file.name ?? url.href)}</a></p>`);
+                            }
+                        }
                     }
                     content.find('script, style, meta, link, noscript, iframe').remove();
                     if (options.remove) {
@@ -138,7 +155,7 @@ export async function policyDetails(list: DataItem[], selectors: string[], optio
                     const date = $('meta[name="PubDate" i], meta[name="publishdate" i]').first().attr('content');
                     return { description: content.html() || undefined, date };
                 });
-                return { ...item, description: detail.description, pubDate: policyDate(detail.date) ?? item.pubDate };
+                return { ...item, description: detail.description, pubDate: options.preferListDate ? (item.pubDate ?? policyDate(detail.date)) : (policyDate(detail.date) ?? item.pubDate) };
             } catch (error) {
                 logger.warn(`Unable to fetch government article ${item.link}: ${error}`);
                 return item;
